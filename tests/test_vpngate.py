@@ -483,7 +483,7 @@ def test_mirror_is_fallback_by_default_and_ranking_is_not_trusted_when_merged(mo
     class FakeSession:
         def get(self, url, timeout, stream=False):
             calls.append(url)
-            return FakeResponse("official" if "official" in url else "mirror")
+            return FakeResponse("official" if "official" in url else "HostName\nmirror")
 
     monkeypatch.setattr(
         vpngate,
