@@ -420,3 +420,94 @@ def test_atomic_write_text(tmp_path):
     vpngate.atomic_write_text(str(target), "line1\nline2\n")
     assert target.read_text(encoding="utf-8") == "line1\nline2\n"
     assert list(target.parent.glob("*.tmp-*")) == []
+
+
+# ---------------------------------------------------------------------------
+# 数据源信任与资源上限
+# ---------------------------------------------------------------------------
+def test_to_sstp_nodes_rejects_malformed_host_and_ip():
+    config = b64("proto tcp\nremote 1.1.1.1 443\n")
+    rows = [
+        {"host": "evil.example\ninjected", "ip": "1.1.1.1", "config_b64": config},
+        {"host": "bad_host.example", "ip": "1.1.1.1", "config_b64": config},
+        {"host": "good.example", "ip": "not-an-ip", "config_b64": config},
+        {"host": "good.example", "ip": "1.1.1.1", "config_b64": config},
+    ]
+    nodes = vpngate.to_sstp_nodes(rows)
+    assert [node.host for node in nodes] == ["good.example"]
+
+
+def test_read_response_text_enforces_byte_limit():
+    class FakeResponse:
+        headers = {}
+        encoding = "utf-8"
+
+        def iter_content(self, chunk_size):
+            yield b"1234"
+            yield b"5678"
+
+    with pytest.raises(ValueError, match="字节上限"):
+        vpngate._read_response_text(FakeResponse(), 7)
+
+
+def test_env_int_enforces_maximum(monkeypatch):
+    monkeypatch.setenv("CHECK_CONCURRENCY", "1000")
+    with pytest.raises(ConfigError, match="不能大于 64"):
+        vpngate._env_int("CHECK_CONCURRENCY", 20, minimum=1, maximum=64)
+
+
+def test_mirror_is_fallback_by_default_and_ranking_is_not_trusted_when_merged(monkeypatch):
+    official = [{"host": "official", "ip": "1.1.1.1", "ping": 50, "score": 10}]
+    mirror = [{"host": "mirror", "ip": "1.1.1.2", "ping": 1, "score": 999999}]
+    calls = []
+
+    class FakeResponse:
+        headers = {}
+        encoding = "utf-8"
+
+        def __init__(self, text):
+            self.text = text
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            yield self.text.encode()
+
+    class FakeSession:
+        def get(self, url, timeout, stream=False):
+            calls.append(url)
+            return FakeResponse("official" if "official" in url else "mirror")
+
+    monkeypatch.setattr(
+        vpngate,
+        "parse_csv",
+        lambda text: [dict(official[0])] if text == "official" else [dict(mirror[0])],
+    )
+    cfg = make_config(
+        vpngate_api="http://official.invalid/api",
+        vpngate_mirror="https://mirror.invalid/data.csv",
+        vpngate_extra_mirrors=(),
+        merge_mirror=False,
+    )
+    rows, _ = vpngate.fetch_vpngate(cfg, FakeSession())
+    assert [row["host"] for row in rows] == ["official"]
+    assert calls == ["http://official.invalid/api"]
+
+    calls.clear()
+    cfg = make_config(
+        vpngate_api="http://official.invalid/api",
+        vpngate_mirror="https://mirror.invalid/data.csv",
+        vpngate_extra_mirrors=(),
+        merge_mirror=True,
+    )
+    rows, _ = vpngate.fetch_vpngate(cfg, FakeSession())
+    mirror_row = next(row for row in rows if row["host"] == "mirror")
+    assert mirror_row["ping"] is None
+    assert mirror_row["score"] is None

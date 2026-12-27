@@ -2,7 +2,7 @@
 """VPN Gate SSTP 节点检测与优选入口流水线（模板仓库）。
 
 流程:
-  1. 多源合并抓取 VPN Gate 原始节点（官方 API + 活跃 GitHub 镜像合并，扩大候选池）
+  1. 抓取 VPN Gate 原始节点（默认只用官方 API，GitHub 镜像仅作回退；MERGE_MIRROR=1 才合并）
   2. 只保留带 TCP 入口的 SSTP 节点（VPN Gate 的 TCP 端口即 SSTP 端口）
   3. (host, port) + (ip, port) 双重去重 → 按 Ping/Score 预排序 → 按上限截断（保护 Worker 免费额度）
   4. 并发调用检测 Worker（仅对瞬态超时重试，遇 HTTP 429 自动熔断）
@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import ipaddress
 import json
 import os
 import re
@@ -62,6 +63,15 @@ DEFAULT_VPNGATE_EXTRA_MIRRORS = (
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
 )
 DEFAULT_OPTIMAL_API = ""
+
+# 不可信数据源的资源上限：正常官方列表只有数百行、数 MB，超限直接拒绝该源。
+MAX_SOURCE_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_WORKER_RESPONSE_BYTES = 1024 * 1024
+MAX_OPTIMAL_RESPONSE_BYTES = 1024 * 1024
+MAX_SOURCE_ROWS = 5_000
+MAX_CONFIG_B64_CHARS = 64 * 1024
+MAX_CONFIG_BYTES = 32 * 1024
+MAX_OPTIMAL_ENDPOINTS = 1_000
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -223,7 +233,7 @@ def die(section: str, msg: str, code: int = 2) -> None:
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
-def _env_int(name: str, default: int, minimum: int = 0) -> int:
+def _env_int(name: str, default: int, minimum: int = 0, maximum: int | None = None) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -233,10 +243,12 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         raise ConfigError(f"{name} 需要是整数，当前值：{raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} 不能小于 {minimum}，当前值：{value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 不能大于 {maximum}，当前值：{value}")
     return value
 
 
-def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+def _env_float(name: str, default: float, minimum: float = 0.0, maximum: float | None = None) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -246,6 +258,8 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
         raise ConfigError(f"{name} 需要是数字，当前值：{raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} 不能小于 {minimum}，当前值：{value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 不能大于 {maximum}，当前值：{value}")
     return value
 
 
@@ -417,7 +431,7 @@ class Config:
     fast_latency_ms: int = 1500
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
-    merge_mirror: bool = True
+    merge_mirror: bool = False
 
     @classmethod
     def load(cls) -> "Config":
@@ -446,26 +460,26 @@ class Config:
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
             vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
             worker_base=worker_base,
-            concurrency=_env_int("CHECK_CONCURRENCY", 20, minimum=1),
-            check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
-            deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0),
-            http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0),
-            max_check_nodes=_env_int("MAX_CHECK_NODES", 150),
+            concurrency=_env_int("CHECK_CONCURRENCY", 20, minimum=1, maximum=64),
+            check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0, maximum=120.0),
+            deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0, maximum=3600.0),
+            http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0, maximum=300.0),
+            max_check_nodes=_env_int("MAX_CHECK_NODES", 150, maximum=1000),
             public_dir=os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public")),
             template_html=os.path.join(REPO_DIR, "web", "index.html"),
             edge_hosts=tuple(edge_hosts),
             optimal_api=os.environ.get("OPTIMAL_API", DEFAULT_OPTIMAL_API),
             nodes_url=derive_nodes_url(),
-            min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
-            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 50),
-            max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 30),
+            min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0, maximum=1.0),
+            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 50, maximum=1000),
+            max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 30, maximum=1000),
             vpngate_extra_mirrors=extra_mirrors,
-            check_retries=_env_int("CHECK_RETRIES", 1, minimum=0),
-            edge_per_node=_env_int("EDGE_PER_NODE", 3, minimum=1),
-            fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0),
-            edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
+            check_retries=_env_int("CHECK_RETRIES", 1, minimum=0, maximum=3),
+            edge_per_node=_env_int("EDGE_PER_NODE", 3, minimum=1, maximum=10),
+            fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0, maximum=60_000),
+            edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5, maximum=30.0),
             probe_edges=_env_bool("PROBE_EDGES", True),
-            merge_mirror=_env_bool("MERGE_MIRROR", True),
+            merge_mirror=_env_bool("MERGE_MIRROR", False),
         )
 
 
@@ -497,15 +511,31 @@ def make_session(pool_size: int = 32, retries: int = 2) -> requests.Session:
     return session
 
 
+def _read_response_text(resp: requests.Response, max_bytes: int) -> str:
+    """流式读取响应并封顶字节数，避免异常数据源耗尽 Runner 内存。"""
+    declared = resp.headers.get("Content-Length") if resp.headers else None
+    if declared and declared.isdigit() and int(declared) > max_bytes:
+        raise ValueError(f"响应超过 {max_bytes} 字节上限")
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"响应超过 {max_bytes} 字节上限")
+        chunks.append(chunk)
+    return b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+
+
 # ---------------------------------------------------------------------------
 # 数据抓取与解析（支持多源合并扩大候选池）
 # ---------------------------------------------------------------------------
-def _parse_mirror_response(resp: requests.Response) -> list[dict[str, Any]]:
-    text = resp.text or ""
+def _parse_mirror_response(text: str) -> list[dict[str, Any]]:
     head = "\n".join(text.splitlines()[:10])
     if "HostName" in head:
         return parse_csv(text)
-    return parse_mirror_json(resp.json())
+    return parse_mirror_json(json.loads(text))
 
 
 def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str, Any]], str]:
@@ -515,9 +545,9 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
 
     try:
         log("VPN GATE", f"获取官方 API: {cfg.vpngate_api}")
-        resp = session.get(cfg.vpngate_api, timeout=cfg.http_timeout)
-        resp.raise_for_status()
-        rows = parse_csv(resp.text)
+        with session.get(cfg.vpngate_api, timeout=cfg.http_timeout, stream=True) as resp:
+            resp.raise_for_status()
+            rows = parse_csv(_read_response_text(resp, MAX_SOURCE_RESPONSE_BYTES))
         if rows:
             log("VPN GATE", f"主源(官方 API) 获取到 {len(rows)} 个原始节点")
             combined.extend(rows)
@@ -543,9 +573,16 @@ def fetch_vpngate(cfg: Config, session: requests.Session) -> tuple[list[dict[str
             try:
                 label = "补充镜像" if combined else "回退镜像"
                 log("VPN GATE", f"获取{label}: {url}")
-                resp = session.get(url, timeout=mirror_timeout)
-                resp.raise_for_status()
-                rows = _parse_mirror_response(resp)
+                with session.get(url, timeout=mirror_timeout, stream=True) as resp:
+                    resp.raise_for_status()
+                    rows = _parse_mirror_response(
+                        _read_response_text(resp, MAX_SOURCE_RESPONSE_BYTES)
+                    )
+                if combined:
+                    # 合并模式下不采信镜像自报的 Ping/Score，避免污染源挤占检测名额。
+                    for row in rows:
+                        row["ping"] = None
+                        row["score"] = None
                 if rows:
                     log("VPN GATE", f"{label}获取到 {len(rows)} 个原始节点")
                     combined.extend(rows)
@@ -623,8 +660,10 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
 
         host = cell(idx_host)
         ip = cell(idx_ip)
-        if not host or not ip:
+        if not host or not ip or len(host) > 253 or len(ip) > 45:
             continue
+        if len(rows) >= MAX_SOURCE_ROWS:
+            break
 
         def to_int(index: int | None) -> int | None:
             raw = cell(index)
@@ -634,9 +673,9 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
             {
                 "host": host,
                 "ip": ip,
-                "country_long": cell(idx_long),
-                "country_short": cell(idx_short),
-                "config_b64": cell(idx_config),
+                "country_long": cell(idx_long)[:100],
+                "country_short": cell(idx_short)[:10],
+                "config_b64": cell(idx_config) if len(cell(idx_config)) <= MAX_CONFIG_B64_CHARS else "",
                 "ping": to_int(idx_ping),
                 "score": to_int(idx_score),
             }
@@ -654,12 +693,12 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
             servers.append(item)
 
     rows: list[dict[str, Any]] = []
-    for server in servers:
+    for server in servers[:MAX_SOURCE_ROWS]:
         if not isinstance(server, dict):
             continue
         host = str(server.get("hostname") or server.get("host") or "").strip()
         ip = str(server.get("ip") or "").strip()
-        if not host or not ip:
+        if not host or not ip or len(host) > 253 or len(ip) > 45:
             continue
 
         def as_int(key: str) -> int | None:
@@ -674,13 +713,16 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 "ip": ip,
                 "country_long": str(
                     server.get("countrylong") or server.get("country_long") or server.get("country") or ""
-                ).strip(),
+                ).strip()[:100],
                 "country_short": str(
                     server.get("countryshort") or server.get("country_short") or ""
-                ).strip(),
-                "config_b64": str(
-                    server.get("openvpn_configdata_base64") or server.get("config_b64") or ""
-                ).strip(),
+                ).strip()[:10],
+                "config_b64": (
+                    str(server.get("openvpn_configdata_base64") or server.get("config_b64") or "").strip()
+                    if len(str(server.get("openvpn_configdata_base64") or server.get("config_b64") or "").strip())
+                    <= MAX_CONFIG_B64_CHARS
+                    else ""
+                ),
                 "ping": as_int("ping"),
                 "score": as_int("score"),
             }
@@ -713,14 +755,40 @@ class Node:
         }
 
 
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _normalize_node_host(raw: str) -> str | None:
+    """校验数据源给出的主机名，只接受普通 DNS 标签，拒绝分隔符/控制字符注入。"""
+    host = (raw or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253:
+        return None
+    if "." not in host:
+        host = f"{host}.opengw.net"
+    labels = host.split(".")
+    if len(labels) < 2 or any(not _HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return host
+
+
+def _normalize_node_ip(raw: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address((raw or "").strip()))
+    except ValueError:
+        return None
+
+
 def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
     nodes: list[Node] = []
     for row in rows:
         config_b64 = row.get("config_b64") or ""
-        if not config_b64:
+        if not config_b64 or len(config_b64) > MAX_CONFIG_B64_CHARS:
             continue
         try:
-            config = base64.b64decode(config_b64, validate=False).decode("utf-8", "replace")
+            config_bytes = base64.b64decode(config_b64, validate=False)
+            if len(config_bytes) > MAX_CONFIG_BYTES:
+                continue
+            config = config_bytes.decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             continue
         if not _PROTO_TCP_RE.search(config):
@@ -732,18 +800,17 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
         if not 1 <= port <= 65535:
             continue
 
-        host = (row.get("host") or "").strip().lower()
-        if not host:
+        # VPN Gate 主机名有时是 public-vpn-153，有时已是完整域名；两者都必须通过 DNS 标签校验。
+        host = _normalize_node_host(row.get("host") or "")
+        ip = _normalize_node_ip(row.get("ip") or "")
+        if not host or not ip:
             continue
-        # VPN Gate 主机名有时是 public-vpn-153，有时已是完整域名
-        if "." not in host:
-            host = f"{host}.opengw.net"
 
         nodes.append(
             Node(
                 host=host,
                 port=port,
-                ip=(row.get("ip") or "").strip(),
+                ip=ip,
                 country=(row.get("country_long") or "").strip(),
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
@@ -831,8 +898,9 @@ def _check_once(
         }
     )
     url = worker_base + quote(f"{node.host}:{node.port}", safe="")
+    response = None
     try:
-        response = session.get(url, timeout=timeout)
+        response = session.get(url, timeout=timeout, stream=True)
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
             result["worker_error"] = True
@@ -840,7 +908,9 @@ def _check_once(
                 result["rate_limited"] = True
             return result
 
-        payload = response.json()
+        payload = json.loads(_read_response_text(response, MAX_WORKER_RESPONSE_BYTES))
+        if not isinstance(payload, dict):
+            raise ValueError("检测 Worker 返回的不是 JSON 对象")
         success = bool(payload.get("success"))
         result["success"] = success
         result["status"] = "success" if success else "failed"
@@ -850,9 +920,9 @@ def _check_once(
             payload.get("error") or payload.get("message") or "check failed"
         )
 
-        exit_info = payload.get("exit") or {}
+        exit_info = payload.get("exit") if isinstance(payload.get("exit"), dict) else {}
         if success and exit_info:
-            asn = exit_info.get("asn") or {}
+            asn = exit_info.get("asn") if isinstance(exit_info.get("asn"), dict) else {}
             org = str(asn.get("org") or asn.get("name") or "")
             result["exit"] = {
                 "ip": exit_info.get("ip"),
@@ -872,6 +942,9 @@ def _check_once(
         result["error"] = f"{type(exc).__name__}: {exc}"
         result["worker_error"] = True
         return result
+    finally:
+        if response is not None:
+            response.close()
 
 
 def check_one(
@@ -1001,12 +1074,15 @@ def fetch_optimal_endpoints(cfg: Config, session: requests.Session) -> list[str]
     for url in (u.strip() for u in raw.split(",") if u.strip()):
         try:
             log("OPTIMAL API", f"请求优选 API: {url}")
-            response = session.get(url, timeout=min(cfg.http_timeout, 15))
-            if response.status_code != 200:
-                log("OPTIMAL API", f"API 返回状态码异常: {response.status_code}")
-                continue
+            with session.get(url, timeout=min(cfg.http_timeout, 15), stream=True) as response:
+                if response.status_code != 200:
+                    log("OPTIMAL API", f"API 返回状态码异常: {response.status_code}")
+                    continue
+                text = _read_response_text(response, MAX_OPTIMAL_RESPONSE_BYTES)
             count = 0
-            for line in response.text.splitlines():
+            for line in text.splitlines():
+                if len(endpoints) >= MAX_OPTIMAL_ENDPOINTS:
+                    break
                 endpoint = normalize_endpoint(line)
                 if endpoint and endpoint not in seen:
                     seen.add(endpoint)
